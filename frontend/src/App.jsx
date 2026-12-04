@@ -2,6 +2,7 @@ import React from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
 import Probe from "./pages/Probe";
 import Tier from "./pages/Tier";
+import Ledger from "./pages/Ledger";
 import Admit from "./pages/Admit";
 import Load from "./pages/Load";
 import Cool from "./pages/Cool";
@@ -16,6 +17,7 @@ import Force from "./pages/Force";
 const links = [
   ["/", "探温"],
   ["/tier", "档位"],
+  ["/ledger", "跨档账"],
   ["/admit", "许写"],
   ["/load", "负载"],
   ["/cool", "冷却"],
@@ -35,7 +37,7 @@ export default function App() {
         <div className="brand-mark">烫</div>
         <div>
           <div className="brand-name">烫限匣</div>
-          <div className="brand-sub">芯片发烫就降档限写，凉了再恢复。探温、档位、许写回执和热预算必须对得上。</div>
+          <div className="brand-sub">芯片发烫就降档限写，凉了再恢复。探温、档位、跨档账、许写回执和热预算必须对得上。</div>
         </div>
       </header>
       <nav className="topnav">
@@ -49,6 +51,7 @@ export default function App() {
         <Routes>
             <Route path="/" element={<Probe />} />
             <Route path="/tier" element={<Tier />} />
+            <Route path="/ledger" element={<Ledger />} />
             <Route path="/admit" element={<Admit />} />
             <Route path="/load" element={<Load />} />
             <Route path="/cool" element={<Cool />} />

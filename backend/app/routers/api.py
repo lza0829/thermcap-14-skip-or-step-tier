@@ -10,10 +10,14 @@ router = APIRouter()
 
 class WriteIn(BaseModel):
     payload: str = Field(min_length=1, max_length=64)
+    bag: str | None = None
+    round_id: int | None = None
 
 
 class LoadIn(BaseModel):
     delta_c: float = 8.0
+    bag: str | None = None
+    fixture: str | None = None
 
 
 class CoolTickIn(BaseModel):
@@ -26,10 +30,14 @@ class RulesIn(BaseModel):
     cool_seconds: int | None = None
     write_cost: int | None = None
     frozen: str | None = None
+    read_only_celsius: float | None = None
+    stop_write_celsius: float | None = None
 
 
 class TierIn(BaseModel):
     tier: str
+    bag: str | None = None
+    reason: str | None = None
 
 
 class BoardIn(BaseModel):
@@ -38,6 +46,7 @@ class BoardIn(BaseModel):
 
 class InflightIn(BaseModel):
     payload: str = Field(min_length=1, max_length=64)
+    bag: str | None = None
 
 
 class InflightFinishIn(BaseModel):
@@ -45,10 +54,18 @@ class InflightFinishIn(BaseModel):
     success: bool = True
 
 
+def _resolve_bid(conn, board_id: int | None) -> int:
+    if board_id is not None:
+        if not conn.execute("SELECT id FROM boards WHERE id=?", (board_id,)).fetchone():
+            raise HTTPException(404, "板芯不存在")
+        return int(board_id)
+    return th.active_board_id(conn)
+
+
 @router.get("/探温")
-def list_probes():
+def list_probes(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid = _resolve_bid(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM probes WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
@@ -56,28 +73,49 @@ def list_probes():
 
 
 @router.get("/档位")
-def get_tier():
+def get_tier(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
-        return {"板芯": bid, "档位": th.get_tier(conn, bid)}
+        bid = _resolve_bid(conn, board_id)
+        return {"板芯": bid, "档位": th.get_tier(conn, bid), "听法": th.get_doctrine(conn, bid)}
+
+
+@router.get("/档位/史")
+def tier_history(board_id: int | None = None, limit: int = 100):
+    with db() as conn:
+        bid = _resolve_bid(conn, board_id)
+        rows = conn.execute(
+            "SELECT * FROM tier_history WHERE board_id=? ORDER BY id DESC LIMIT ?",
+            (bid, min(max(limit, 1), 500)),
+        ).fetchall()
+        return {"板芯": bid, "档位史": [row_dict(r) for r in rows]}
 
 
 @router.post("/档位/手动")
 def set_tier_manual(body: TierIn):
     with db() as conn:
         bid = th.active_board_id(conn)
-        rules = th.get_rules(conn)
-        if rules and rules["frozen"] == "是":
-            raise HTTPException(400, "温规已冻结，拒手动改档")
-        th.set_tier(conn, bid, body.tier, "手动")
+        try:
+            out = th.manual_set_tier(
+                conn, bid, body.tier, bag=body.bag, reason=body.reason or ""
+            )
+        except PermissionError as e:
+            raise HTTPException(400, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         th.refresh_verify(conn, bid)
-        return {"板芯": bid, "档位": body.tier}
+        return {
+            "板芯": bid,
+            "档位": body.tier,
+            "松回": bool(out.get("松回")),
+            "灰签": out.get("灰签"),
+            "账": out.get("账"),
+        }
 
 
 @router.get("/许写")
-def list_writes():
+def list_writes(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid = _resolve_bid(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM write_log WHERE board_id=? ORDER BY id DESC LIMIT 30", (bid,)
         ).fetchall()
@@ -116,11 +154,12 @@ def do_write(body: WriteIn):
         conn.execute(
             "INSERT INTO write_log(board_id, payload, result, tier_seen, budget_after, at) "
             "VALUES (?,?,?,?,?,?)",
-            (bid, body.payload, result, tier, left if result.startswith("成功") else left, now()),
+            (bid, body.payload, result, tier, left, now()),
         )
         th.add_event(conn, bid, "许写", f"{result}|{body.payload}")
+        mao = th.attach_mao(conn, bid, body.payload, result, round_id=body.round_id)
         th.refresh_verify(conn, bid)
-        return {"结果": result, "档位": tier, "预算余": left}
+        return {"结果": result, "档位": tier, "预算余": left, "账": mao}
 
 
 @router.get("/负载")
@@ -138,6 +177,13 @@ def load_up(body: LoadIn):
     with db() as conn:
         bid = th.active_board_id(conn)
         delta = float(body.delta_c)
+        # 加压前最高温拓印（五格之“加压前后温差”的前格）
+        t_before = th.max_probe_c(conn, bid)
+        peer = conn.execute(
+            "SELECT id FROM boards WHERE id<>? ORDER BY id LIMIT 1", (bid,)
+        ).fetchone()
+        peer_bid = int(peer["id"]) if peer else None
+        peer_before = th.shell_max_c(conn, peer_bid)
         conn.execute(
             "UPDATE probes SET celsius = celsius + ?, at=? WHERE board_id=? AND alive='是'",
             (delta, now(), bid),
@@ -147,14 +193,28 @@ def load_up(body: LoadIn):
             (bid, "加压", delta, "成功", now()),
         )
         th.add_event(conn, bid, "加压", f"+{delta}")
-        th.maybe_auto_tier(conn, bid)
-        # start cool clock if heated
+        peer_after = th.shell_max_c(conn, peer_bid)
+        peer_delta = (peer_after - peer_before) if (
+            peer_before is not None and peer_after is not None
+        ) else 0.0
+        cross = th.pressure_transition(
+            conn, bid,
+            bag=body.bag, fixture=body.fixture,
+            temp_before=t_before, peer_shell_delta=peer_delta,
+        )
+        # 加热后启动冷却钟（与既有行为一致；阶梯定时器是独立逻辑钟）
         cool_sec = int(th.get_rules(conn)["cool_seconds"])
         conn.execute(
             "UPDATE cool_state SET remain_sec=? WHERE board_id=?", (cool_sec, bid)
         )
         th.refresh_verify(conn, bid)
-        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
+        return {
+            "最高": th.max_probe_c(conn, bid),
+            "档位": th.get_tier(conn, bid),
+            "加压前最高": round(t_before, 2),
+            "加压Δ": delta,
+            "跨档": cross,
+        }
 
 
 @router.post("/负载/卸压")
@@ -226,7 +286,14 @@ def reset_budget():
 def list_boards():
     with db() as conn:
         rows = conn.execute("SELECT * FROM boards ORDER BY id").fetchall()
-        return {"板芯": [row_dict(r) for r in rows]}
+        out = []
+        for r in rows:
+            d = row_dict(r)
+            d["档位"] = th.get_tier(conn, int(r["id"]))
+            d["最高"] = th.max_probe_c(conn, int(r["id"]))
+            d["壳温"] = th.shell_max_c(conn, int(r["id"]))
+            out.append(d)
+        return {"板芯": out}
 
 
 @router.post("/板芯/切换")
@@ -254,17 +321,35 @@ def set_rules(body: RulesIn):
         cur = th.get_rules(conn)
         if cur and cur["frozen"] == "是" and body.frozen != "否":
             # allow unfreeze
-            if body.up_celsius is not None or body.down_celsius is not None or body.cool_seconds is not None or body.write_cost is not None:
+            if any(v is not None for v in (
+                body.up_celsius, body.down_celsius, body.cool_seconds,
+                body.write_cost, body.read_only_celsius, body.stop_write_celsius,
+            )):
                 raise HTTPException(400, "冻结中拒改阈值")
         fields = []
         vals = []
-        for k in ("up_celsius", "down_celsius", "cool_seconds", "write_cost", "frozen"):
+        for k in (
+            "up_celsius", "down_celsius", "cool_seconds", "write_cost",
+            "frozen", "read_only_celsius", "stop_write_celsius",
+        ):
             v = getattr(body, k)
             if v is not None:
                 fields.append(f"{k}=?")
                 vals.append(v)
         if not fields:
             raise HTTPException(400, "无改动")
+        # 阈值序校验：降档阈 < 升档阈 < 只读阈 < 停写阈（本拍只许旁读，不许靠改阈冒充跳档）
+        up = float(body.up_celsius if body.up_celsius is not None else cur["up_celsius"])
+        down = float(body.down_celsius if body.down_celsius is not None else cur["down_celsius"])
+        ro = body.read_only_celsius
+        sw = body.stop_write_celsius
+        ro_eff = float(ro if ro is not None else (cur["read_only_celsius"] or up + 5))
+        sw_eff = float(sw if sw is not None else (cur["stop_write_celsius"] or up + 15))
+        if not (down < up < ro_eff < sw_eff):
+            raise HTTPException(
+                400,
+                f"温规阈值须满足 降档阈({down}) < 升档阈({up}) < 只读阈({ro_eff}) < 停写阈({sw_eff})",
+            )
         conn.execute(f"UPDATE rules SET {', '.join(fields)} WHERE id=1", vals)
         bid = th.active_board_id(conn)
         th.add_event(conn, bid, "改温规", ",".join(fields))
@@ -273,9 +358,9 @@ def set_rules(body: RulesIn):
 
 
 @router.get("/烫迹")
-def list_events():
+def list_events(board_id: int | None = None):
     with db() as conn:
-        bid = th.active_board_id(conn)
+        bid = _resolve_bid(conn, board_id)
         rows = conn.execute(
             "SELECT * FROM events WHERE board_id=? ORDER BY id DESC LIMIT 50", (bid,)
         ).fetchall()
@@ -302,15 +387,18 @@ def inflight_start(body: InflightIn):
         ).fetchone()
         if cur:
             raise HTTPException(400, "已有半烫在途")
-        conn.execute(
-            "INSERT INTO inflight(board_id, payload, state, tier_at_start, at) VALUES (?,?,?,?,?)",
-            (bid, body.payload, "在途", tier, now()),
+        ts = now()
+        cur = conn.execute(
+            "INSERT INTO inflight(board_id, payload, state, tier_at_start, at, bag) "
+            "VALUES (?,?,?,?,?,?)",
+            (bid, body.payload, "在途", tier, ts, body.bag or ""),
         )
+        inflight_id = int(cur.lastrowid)
         th.add_event(conn, bid, "半烫开始", body.payload)
+        # 若正掐在阶梯升档中途（半14），把在途与该轮次账挂钩
+        th.link_inflight_to_stair(conn, bid, inflight_id, body.bag or "")
         th.refresh_verify(conn, bid)
-        row = conn.execute(
-            "SELECT * FROM inflight WHERE board_id=? AND state='在途'", (bid,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM inflight WHERE id=?", (inflight_id,)).fetchone()
         return row_dict(row)
 
 
@@ -324,6 +412,7 @@ def inflight_finish(body: InflightFinishIn):
         if row["state"] != "在途":
             raise HTTPException(400, "非在途")
         tier_now = th.get_tier(conn, bid)
+        rollback = None
         if body.success:
             # complete under current tier rules via write path semantics
             left, _ = th.get_budget(conn, bid)
@@ -349,10 +438,12 @@ def inflight_finish(body: InflightFinishIn):
         else:
             state = "回退"
             detail = "主动失败"
+            # 半截升档失败：挂钩的阶梯中止，档名同回升前档（通常同回全速）
+            rollback = th.inflight_failure_rollback(conn, bid, row)
         conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
         th.add_event(conn, bid, "半烫收口", f"{state}|{detail}")
         th.refresh_verify(conn, bid)
-        return {"状态": state, "说明": detail, "现档": tier_now}
+        return {"状态": state, "说明": detail, "现档": th.get_tier(conn, bid), "回退账": rollback}
 
 
 @router.get("/烫核")
